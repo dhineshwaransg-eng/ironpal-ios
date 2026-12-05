@@ -1,0 +1,92 @@
+name: iOS build
+# Public repo → GitHub-hosted runners are free.
+# Security model:
+#  • The food database is third-party data, so it is stored ENCRYPTED in the repo (ios/IronPal/Resources/foods.json.enc)
+#    and decrypted only inside the build with the secret IPA_PASSPHRASE. No access to any other repo.
+#  • The IPA contains that data, so it leaves the build only ENCRYPTED with the same secret.
+#  • Two jobs: "build" can only read the repo; "release" (write access) runs no build tools.
+#  • Actions are GitHub's own, pinned to commit SHAs. Checkout never stores credentials on disk.
+#  • Runs on pushes to main and manual runs only, never on pull requests (forks never see secrets).
+on:
+  push:
+    branches: [main]
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  workflow_dispatch:
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ANALYTICS: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Decrypt the food database
+        env:
+          IPA_PASSPHRASE: ${{ secrets.IPA_PASSPHRASE }}
+        run: |
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          "$OPENSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 \
+            -in ios/IronPal/Resources/foods.json.enc -out ios/IronPal/Resources/foods.json -pass env:IPA_PASSPHRASE
+          rm ios/IronPal/Resources/foods.json.enc
+      - name: Generate project
+        run: xcodebuild -version && brew install xcodegen && cd ios && xcodegen generate
+      - name: Build (unsigned)
+        run: |
+          cd ios
+          set -o pipefail
+          xcodebuild -project IronPal.xcodeproj -scheme IronPal -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -archivePath build/IronPal.xcarchive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" archive 2>&1 | tee build.log | grep -E "error:|BUILD|ARCHIVE" || true
+          test -d build/IronPal.xcarchive/Products/Applications/IronPal.app
+      - name: Show errors
+        if: failure()
+        run: grep -E "error:" ios/build.log | sort -u | head -80
+      - name: Package + encrypt
+        env:
+          IPA_PASSPHRASE: ${{ secrets.IPA_PASSPHRASE }}
+        run: |
+          cd ios && mkdir -p Payload out && cp -R build/IronPal.xcarchive/Products/Applications/IronPal.app Payload/
+          zip -qry IronPal.ipa Payload
+          rm -rf Payload/IronPal.app/PlugIns && zip -qry IronPal-no-widgets.ipa Payload
+          OPENSSL="$(brew --prefix openssl@3)/bin/openssl"
+          for f in IronPal.ipa IronPal-no-widgets.ipa; do
+            "$OPENSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -salt -in "$f" -out "out/$f.enc" -pass env:IPA_PASSPHRASE
+          done
+          rm -rf IronPal.ipa IronPal-no-widgets.ipa Payload IronPal/Resources/foods.json
+          ls -la out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9   # v7.0.2
+        with:
+          name: encrypted-ipa
+          path: ios/out/*.enc
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333   # v8.0.2
+        with:
+          name: encrypted-ipa
+          path: out
+      - name: Publish (encrypted) as release "latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete latest -y --cleanup-tag || true
+          gh release create latest out/IronPal.ipa.enc out/IronPal-no-widgets.ipa.enc \
+            -t "IronPal build ${{ github.run_number }}" -n "Encrypted build from ${{ github.sha }}. Not usable without the owner's key."

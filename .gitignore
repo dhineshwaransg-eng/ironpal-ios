@@ -1,0 +1,6 @@
+ios/IronPal/Resources/foods.json
+ios/build/
+ios/out/
+ios/*.xcodeproj
+*.ipa
+.DS_Store
